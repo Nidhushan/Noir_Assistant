@@ -5,6 +5,7 @@ const sendButton = chatForm.querySelector("button");
 let currentConversationId = localStorage.getItem("noir_conversation_id");
 const newChatButton = document.getElementById("new-chat-button");
 const conversationList = document.getElementById("conversation-list");
+let shouldTranscribeRecording = false;
 
 newChatButton.addEventListener("click", function() {
     currentConversationId = null;
@@ -272,8 +273,9 @@ const voiceInterface = document.getElementById("voice-interface");
 const voiceClose = document.getElementById("voice-close");
 const voiceStatus = document.getElementById("voice-status");
 
+
 const voiceRecordButton = document.getElementById("voice-record");
-const voicePreview = document.getElementById("voice-preview");
+
 
 let mediaRecorder = null;
 let audioStream = null;
@@ -281,57 +283,24 @@ let audioChunks = [];
 let audioUrl = null;
 let voiceRequestPending = false;
 
-
-async function transcribeAndSend(audioBlob) {
-    voiceStatus.textContent = "Transcribing...";
-    voiceRecordButton.disabled = true;
-
-    try {
-        const formData = new FormData();
-
-        formData.append("audio", audioBlob, "recording.webm");
-
-        const response = await fetch("/api/voice/transcribe", {
-            method: "POST",
-            body: formData
-        });
-
-        if (!response.ok) {
-            const errorData = await response.json();
-            throw new Error(
-                errorData.detail || "Transcription failed."
-            );
-        }
-
-        const data = await response.json();
-
-        if (!data.text || !data.text.trim()) {
-            throw new Error("No speech detected.");
-        }
-
-        console.log("Transcription:", data);
-
-        messageInput.value = data.text;
-        voiceRequestPending = true;
-        chatForm.requestSubmit();
-        voiceStatus.textContent = "Thinking...";
-
-    } catch (error) {
-        console.error("Voice processing error:", error);
-
-        voiceStatus.textContent = error.message;
-
-    } finally {
-        voiceRecordButton.disabled = false;
-    }
-}
+let keyboardKeyHeld = false;
+let recorderStarting = false;
 
 
-voiceRecordButton.addEventListener("click", async function() {
-    if (mediaRecorder && mediaRecorder.state === "recording") {
-        mediaRecorder.stop();
+// Start or resume recording.
+async function startRecording(source) {
+    if (recorderStarting) return;
+
+    if (mediaRecorder && mediaRecorder.state === "paused") {
+        mediaRecorder.resume();
+        voiceStatus.textContent = "Listening...";
+        voiceRecordButton.textContent = "Stop & send";
         return;
     }
+
+    if (mediaRecorder && mediaRecorder.state === "recording") return;
+
+    recorderStarting = true;
 
     try {
         voiceStatus.textContent = "Requesting microphone...";
@@ -365,40 +334,159 @@ voiceRecordButton.addEventListener("click", async function() {
             }
 
             audioUrl = URL.createObjectURL(audioBlob);
-            voicePreview.src = audioUrl;
-            voicePreview.hidden = false;
 
-            voiceStatus.textContent = "Recording ready";
-            voiceRecordButton.textContent = "Record again";
-            transcribeAndSend(audioBlob);
+            audioStream?.getTracks().forEach(track => track.stop());
+            audioStream = null;
 
             console.log("Recording captured:", {
                 type: audioBlob.type,
-                size: audioBlob.size,
                 sizeKB: (audioBlob.size / 1024).toFixed(2)
             });
 
-            audioStream.getTracks().forEach(track => track.stop());
-            audioStream = null;
+            if (shouldTranscribeRecording) {
+                shouldTranscribeRecording = false;
+                transcribeAndSend(audioBlob);
+            } else {
+                voiceStatus.textContent = "Recording ready";
+            }
+
+            voiceRecordButton.textContent = "Start recording";
         });
 
         mediaRecorder.start();
 
         voiceStatus.textContent = "Listening...";
-        voiceRecordButton.textContent = "Stop recording";
+        voiceRecordButton.textContent = "Stop & send";
+
+        // The key may have been released while microphone permission
+        // was being requested.
+        if (source === "keyboard" && !keyboardKeyHeld) {
+            mediaRecorder.pause();
+            voiceStatus.textContent = "Recording paused";
+            voiceRecordButton.textContent = "Resume with ⌥ / Enter to send";
+        }
 
     } catch (error) {
         console.error("Microphone error:", error);
-
         voiceStatus.textContent = "Microphone unavailable";
-        voiceRecordButton.textContent = "Try again";
+        voiceRecordButton.textContent = "Start recording";
 
-        if (audioStream) {
-            audioStream.getTracks().forEach(track => track.stop());
-            audioStream = null;
-        }
+        audioStream?.getTracks().forEach(track => track.stop());
+        audioStream = null;
+
+    } finally {
+        recorderStarting = false;
+    }
+}
+
+
+// Stop recording and send it for transcription.
+function finishRecordingAndSend() {
+    if (!mediaRecorder || mediaRecorder.state === "inactive") return;
+
+    shouldTranscribeRecording = true;
+    mediaRecorder.stop();
+    voiceStatus.textContent = "Preparing recording...";
+}
+
+
+// Pause recording without submitting it.
+function pauseRecording() {
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+        mediaRecorder.pause();
+        voiceStatus.textContent = "Recording paused";
+        voiceRecordButton.textContent = "Resume with ⌥ / Enter to send";
+    }
+}
+
+
+// Keyboard controls: hold Right Option to record.
+document.addEventListener("keydown", function(event) {
+    if (!voiceInterface.classList.contains("active")) return;
+
+    if (event.code === "AltRight") {
+        event.preventDefault();
+
+        if (keyboardKeyHeld || recorderStarting) return;
+
+        keyboardKeyHeld = true;
+        startRecording("keyboard");
+    }
+
+    // Enter sends the current recording.
+    if (event.code === "Enter" &&
+        mediaRecorder &&
+        mediaRecorder.state !== "inactive") {
+
+        event.preventDefault();
+        keyboardKeyHeld = false;
+        finishRecordingAndSend();
     }
 });
+
+
+// Releasing Right Option pauses recording.
+document.addEventListener("keyup", function(event) {
+    if (event.code === "AltRight") {
+        keyboardKeyHeld = false;
+        pauseRecording();
+    }
+});
+
+
+// On-screen button: click once to start, again to send.
+voiceRecordButton.addEventListener("click", function() {
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        finishRecordingAndSend();
+    } else {
+        keyboardKeyHeld = false;
+        startRecording("button");
+    }
+});
+
+
+async function transcribeAndSend(audioBlob) {
+    voiceStatus.textContent = "Transcribing...";
+    voiceRecordButton.disabled = true;
+
+    try {
+        const formData = new FormData();
+        formData.append("audio", audioBlob, "recording.webm");
+
+        const response = await fetch("/api/voice/transcribe", {
+            method: "POST",
+            body: formData
+        });
+
+        if (!response.ok) {
+            const errorData = await response.json();
+            throw new Error(
+                errorData.detail || "Transcription failed."
+            );
+        }
+
+        const data = await response.json();
+
+        if (!data.text || !data.text.trim()) {
+            throw new Error("No speech detected.");
+        }
+
+        console.log("Transcription:", data);
+
+        messageInput.value = data.text;
+        voiceRequestPending = true;
+        chatForm.requestSubmit();
+        voiceStatus.textContent = "Thinking...";
+
+    } catch (error) {
+        console.error("Voice processing error:", error);
+        voiceStatus.textContent = error.message;
+
+    } finally {
+        voiceRecordButton.disabled = false;
+    }
+}
+
 
 async function speakResponse(text) {
     try {

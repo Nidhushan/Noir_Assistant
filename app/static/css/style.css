@@ -558,3 +558,8 @@ body {
 #voice-preview[hidden] {
     display: none;
 }
+
+.voice-record {
+    user-select: none;
+    -webkit-user-select: none;
+}
